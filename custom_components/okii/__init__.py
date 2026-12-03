@@ -1,0 +1,491 @@
+"""小天才手表（OKII）集成：HA 直连 OKII 服务器拉取定位/电量/状态。
+
+一个 config entry 对应一只手表；同一账户下多只手表 / 多个账户各建一个 entry。
+实体通过 device_info 归到同一台设备下。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import aiohttp
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import slugify
+
+from .const import (
+    APP_CHECKSUM,
+    BASE_STATE_HOST,
+    BASE_STATE_PATH,
+    CONF_ACCOUNT_ID,
+    CONF_AUTH_ID,
+    CONF_DEVICE_ID,
+    CONF_DEVICE_NAME,
+    CONF_MAC,
+    CONF_MACHINE_ID,
+    CONF_APP_DEVICE_NAME,
+    CONF_N_DEVICE_ID,
+    CONF_REGIST_ID,
+    CONF_SCAN_INTERVAL,
+    CONF_TOKEN,
+    CONF_WATCH_ID,
+    ACCEPT_LANGUAGE,
+    DATA_CENTER_CODE,
+    DEFAULT_APP_DEVICE_NAME,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    GLOBE_ZONE_TIME,
+    HOST,
+    LEFT_STATE_PATH,
+    LOCATION_PATH,
+    FIND_WATCH_HOST,
+    FINDWATCHES_PATH,
+    RSA_PATH,
+    VERSION,
+    WATCH_INFO_HOST,
+    WATCH_INFO_PATH,
+    aes_decrypt_response,
+    aes_encrypt_ecb,
+    aes_encrypt_gzip,
+    bd09_to_wgs84,
+    eebbk_header_sign,
+    eebbk_post_sign,
+    generate_nonce,
+    rsa_encrypt_eebbk_key,
+    USER_AGENT,
+)
+
+_LOGGER = logging.getLogger(__name__)
+PLATFORMS = ["device_tracker", "sensor", "binary_sensor", "button"]
+
+
+class OkiiApiError(Exception):
+    """业务接口返回非 000001 或下发失败。"""
+
+
+class OkiiAuthError(Exception):
+    """凭据无效 / 服务端拒绝。"""
+
+
+class OkiiApi:
+    """用一份账号+设备凭据访问 OKII 加密接口。"""
+
+    def __init__(self, data: dict, rsa_key: str | None = None) -> None:
+        self.data = data
+        self.rsa_key = rsa_key  # /rsa 下发的公钥；None 表示用内置兜底
+
+    def _build_body(self) -> str:
+        d = self.data
+        return json.dumps({
+            "accountId": d.get(CONF_ACCOUNT_ID, ""),
+            "appId": "0",
+            "deviceId": d.get(CONF_DEVICE_ID, ""),
+            "imFlag": "1",
+            "mac": d.get(CONF_MAC, ""),
+            "machineId": d.get(CONF_MACHINE_ID, ""),
+            "nDeviceId": d.get(CONF_N_DEVICE_ID, ""),
+            "program": "android",
+            "registId": d.get(CONF_REGIST_ID, 0),
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "token": d.get(CONF_TOKEN, ""),
+        }, separators=(",", ":"))
+
+    def _base_headers(self, nonce: str, signed: str) -> dict:
+        """与 App 抓包完全一致的请求头（含 UA / Device-Name / 数据中心等）。"""
+        device_name = (self.data.get(CONF_APP_DEVICE_NAME) or "").strip() or DEFAULT_APP_DEVICE_NAME
+        return {
+            "program": "android",
+            "Device-Name": device_name,
+            "Version": VERSION,
+            "Accept-Language": ACCEPT_LANGUAGE,
+            "App-Brand": "xtc",
+            "ApkType": "xtc",
+            "dataCenterCode": DATA_CENTER_CODE,
+            "APPGlobeZoneTime": GLOBE_ZONE_TIME,
+            "Content-Encoding": "gzip",
+            "App-Checksum": APP_CHECKSUM,
+            "encrypted": "encrypted",
+            "Eebbk-Key": rsa_encrypt_eebbk_key(nonce, self.rsa_key),
+            "Eebbk-Sign": signed,
+            "Grey": "0",
+            "authId": self.data.get(CONF_AUTH_ID, ""),
+            "Cache-Control": "max-stale=60",
+            "Connection": "Keep-Alive",
+            "Accept-Encoding": "gzip",
+            "User-Agent": USER_AGENT,
+        }
+
+    async def _get(self, base_url: str) -> dict:
+        url = base_url + f"?uuid={uuid.uuid4().hex}"
+        nonce = generate_nonce()
+        body = self._build_body()
+        headers = self._base_headers(nonce, eebbk_header_sign(base_url, body, nonce))
+        headers["Content-Type"] = "application/json;charset=utf-8"
+        headers["Base-Request-Param"] = aes_encrypt_ecb(body.encode(), nonce)
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=20) as resp:
+                raw = await resp.read()
+        return self._decode(raw, nonce)
+
+    async def _post(self, base_url: str, post_body: str) -> dict:
+        url = base_url + f"?uuid={uuid.uuid4().hex}"
+        nonce = generate_nonce()
+        common = self._build_body()
+        headers = self._base_headers(nonce, eebbk_post_sign(base_url, common, post_body, nonce))
+        headers["Content-Type"] = "application/json; charset=UTF-8"
+        headers["Base-Request-Param"] = aes_encrypt_ecb(common.encode(), nonce)
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                url, headers=headers, data=aes_encrypt_gzip(post_body.encode(), nonce), timeout=20
+            ) as resp:
+                raw = await resp.read()
+        return self._decode(raw, nonce)
+
+    @staticmethod
+    def _decode(raw: bytes, nonce: str) -> dict:
+        try:
+            b64 = json.loads(raw.decode())
+            return json.loads(aes_decrypt_response(base64.b64decode(b64), nonce))
+        except Exception as exc:  # noqa: BLE001
+            raise UpdateFailed(f"响应解密/解析失败: {exc}") from exc
+
+    # ---- 具体接口 ----
+    async def async_get_location(self) -> dict:
+        watch_id = self.data[CONF_WATCH_ID]
+        return await self._get(HOST + LOCATION_PATH.format(watch_id=watch_id))
+
+    async def async_play_sound(self) -> dict:
+        """让手表响铃 60 秒（App「找手表」页的播放声音）。
+
+        真正生效的接口是 POST /findwatches/inform，body {"isStart":1,"watchId":...}，
+        成功时 data 是响铃秒数。/findWatch/playSound 会返回 success 但无效果。
+        """
+        return await self._find_watch_inform(1)
+
+    async def async_stop_sound(self) -> dict:
+        """停止响铃（isStart=0）。"""
+        return await self._find_watch_inform(0)
+
+    async def _find_watch_inform(self, is_start: int) -> dict:
+        body = json.dumps(
+            {"isStart": is_start, "watchId": self.data.get(CONF_WATCH_ID, "")},
+            separators=(",", ":"),
+        )
+        payload = await self._post(FIND_WATCH_HOST + FINDWATCHES_PATH, body)
+        if payload.get("code") != "000001":
+            raise OkiiApiError(payload.get("desc") or f"code={payload.get('code')}")
+        if payload.get("pushError"):
+            raise OkiiApiError(f"下发失败: {payload['pushError']}")
+        return payload
+
+    async def async_get_rsa_key(self) -> str | None:
+        """从 GET /rsa 取当前 RSA 公钥（data.publicKey）。"""
+        payload = await self._get(WATCH_INFO_HOST + RSA_PATH)
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, dict):
+            key = data.get("publicKey")
+            if isinstance(key, str) and key.startswith("MF"):
+                return key
+        return None
+
+    async def async_get_watch_info(self) -> dict:
+        watch_id = self.data[CONF_WATCH_ID]
+        return await self._get(WATCH_INFO_HOST + WATCH_INFO_PATH.format(watch_id=watch_id))
+
+    async def async_get_base_state(self) -> dict:
+        post_body = json.dumps({"watchId": self.data[CONF_WATCH_ID]}, separators=(",", ":"))
+        return await self._post(BASE_STATE_HOST + BASE_STATE_PATH, post_body)
+
+    async def async_get_left_state(self) -> dict:
+        post_body = json.dumps({"watchId": self.data[CONF_WATCH_ID]}, separators=(",", ":"))
+        return await self._post(BASE_STATE_HOST + LEFT_STATE_PATH, post_body)
+
+
+def extract_watch_fields(payload: dict) -> dict:
+    """从 /watchaccount/id/{id} 响应里提取展示用字段（放到实体属性）。"""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    item = None
+    if isinstance(data, list) and data:
+        item = data[0]
+    elif isinstance(data, dict):
+        item = data
+    item = item or {}
+
+    def g(key):
+        v = item.get(key)
+        return v if v not in (None, "") else None
+
+    return {
+        "watch_name": g("name"),
+        "model": g("model"),
+        "firmware": g("firmware"),
+        "serial": g("serial"),
+        "imei": g("imei"),
+        "watch_number": g("number"),
+        "wifi_mac": g("wifiAddr"),
+        "bluetooth_mac": g("bluetoothAddr"),
+        "sim_identify": g("smsIdentify"),
+        "telco": g("telcos"),
+        "gender": g("gender"),
+        "birthday": g("birthday"),
+        "height": g("height"),
+        "weight": g("weight"),
+        "grade": g("grade"),
+        "machine_code": g("machinecode"),
+        "release_date": g("releaseDate"),
+        "light_time_ms": g("lightTime"),
+        "school_wifi_config": g("schoolWifiConfig"),
+    }
+
+
+def parse_watch_info(api_data: dict, payload: dict) -> dict:
+    """从 /watchaccount/id/{id} 响应里提取设备档案；拿不到时退回 watchId。"""
+    watch_id = api_data.get(CONF_WATCH_ID, "")
+    item = None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(data, list) and data:
+        item = data[0]
+    elif isinstance(data, dict):
+        item = data
+    item = item or {}
+
+    # 先取硬件标识，name 里要用到
+    serial = (item.get("serial") or "").strip() or watch_id
+    model = (item.get("model") or "").strip() or "OKII Watch"
+    firmware = (item.get("firmware") or "").strip() or None
+    imei = (item.get("imei") or "").strip() or None
+
+    name = (api_data.get(CONF_DEVICE_NAME) or item.get("name") or "").strip()
+    short_id = serial  # serial 本身 13 位，不再截断
+    if name and short_id:
+        name = f"{name} ({short_id})"
+
+    return {
+        # 用出厂序列号做设备唯一键：绑物理硬件，换绑/重登都不变
+        "identifiers": {(DOMAIN, serial)},
+        "name": name or f"小天才 {serial[:8]}",
+        "manufacturer": "小天才",
+        "model": model,
+        "serial_number": serial,
+        "sw_version": firmware,
+        "hw_version": imei,
+    }
+
+
+class OkiiCoordinator(DataUpdateCoordinator):
+    """HA 直连 OKII 拉取手表定位与状态。"""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=DOMAIN,
+            update_interval=timedelta(
+                seconds=entry.options.get(
+                    CONF_SCAN_INTERVAL, entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+                )
+            ),
+        )
+        self.entry = entry
+        self.api = OkiiApi(entry.data)
+        self.watch_info: dict = {}
+        # 先用 watchId 兜底；拉到手表档案后会被 parse_watch_info 覆盖成 serial
+        wid = entry.data.get(CONF_WATCH_ID, entry.entry_id)
+        self.device_info: dict = {
+            "identifiers": {(DOMAIN, wid)},
+            "name": f"小天才 {wid[:8]}",
+            "manufacturer": "小天才",
+            "model": "OKII Watch",
+            "serial_number": wid,
+        }
+
+    async def async_load_rsa_key(self) -> None:
+        """启动时向 /rsa 取最新公钥并重建 api；失败则用内置兜底。"""
+        try:
+            key = await self.api.async_get_rsa_key()
+            if key:
+                self.api = OkiiApi(self.entry.data, rsa_key=key)
+                _LOGGER.debug("已从 /rsa 获取 RSA 公钥")
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("获取 /rsa 公钥失败，使用内置兜底: %s", exc)
+
+    async def async_load_device_info(self) -> None:
+        """启动时拉一次手表档案，用于设备注册（失败不影响主流程）。"""
+        try:
+            payload = await self.api.async_get_watch_info()
+            self.device_info = parse_watch_info(self.entry.data, payload)
+            self.watch_info = extract_watch_fields(payload)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("拉取手表档案失败，退回 watchId 作为设备标识: %s", exc)
+
+    async def _async_update_data(self) -> dict:
+        try:
+            location = await self._fetch_location()
+            state = await self._fetch_base_state()
+            if state:
+                location.update(state)
+            left = await self._fetch_left_state()
+            if left:
+                location.update(left)
+            return location
+        except UpdateFailed:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise UpdateFailed(f"获取定位失败: {exc}") from exc
+
+    async def _fetch_location(self) -> dict:
+        payload = await self.api.async_get_location()
+        data = payload.get("data", {}) if isinstance(payload, dict) else {}
+        lon = data.get("longitude") or data.get("lng")
+        lat = data.get("latitude") or data.get("lat")
+        w_lon, w_lat = (
+            bd09_to_wgs84(float(lon), float(lat))
+            if (lon is not None and lat is not None)
+            else (None, None)
+        )
+        create_time = data.get("createTime")
+        position_time = (
+            datetime.fromtimestamp(create_time / 1000, tz=timezone.utc) if create_time else None
+        )
+        # 周边 WiFi 指纹：接口返回 "bssid,rssi,type|bssid,rssi,type|..."
+        aps: list[dict] = []
+        raw_macs = data.get("macs")
+        if isinstance(raw_macs, str) and raw_macs:
+            for item in raw_macs.split("|"):
+                parts = item.split(",")
+                if len(parts) < 2:
+                    continue
+                try:
+                    aps.append({
+                        "bssid": parts[0],
+                        "rssi": int(parts[1]),
+                        "type": int(parts[2]) if len(parts) > 2 and parts[2] else None,
+                    })
+                except ValueError:
+                    continue
+
+        return {
+            "latitude": w_lat,
+            "longitude": w_lon,
+            "gps_accuracy": data.get("radius"),
+            "position_time": position_time,
+            "wifi_aps": aps,
+            "wifi_ap_count": len(aps),
+        }
+
+    async def _fetch_base_state(self) -> dict:
+        payload = await self.api.async_get_base_state()
+        data = payload.get("data", {}) if isinstance(payload, dict) else {}
+        return {
+            "power_state": data.get("powerState"),
+            "detect_status": data.get("detectStatus"),
+            "online_status": data.get("onlineStatus"),
+        }
+
+    async def _fetch_left_state(self) -> dict:
+        payload = await self.api.async_get_left_state()
+        data = payload.get("data", {}) if isinstance(payload, dict) else {}
+        for item in data.get("leftResidentList") or []:
+            if item.get("stateType") != "electricState":
+                continue
+            extra = item.get("extra") or {}
+            level = extra.get("batteryLevel")
+            return {
+                "battery_electric": int(level) if level is not None else None,
+                "electric_flag": extra.get("electricFlag"),
+                "battery_updated_ms": item.get("dataUpdateTime"),
+            }
+        return {}
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    coordinator = OkiiCoordinator(hass, entry)
+    await coordinator.async_load_rsa_key()
+    await coordinator.async_load_device_info()
+    await coordinator.async_config_entry_first_refresh()
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    async def _refresh(call) -> None:
+        """主动刷新定位（对应 App 定位页的“更新”）。"""
+        await hass.data[DOMAIN][entry.entry_id].async_request_refresh()
+
+    hass.services.async_register(DOMAIN, "refresh", _refresh)
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+    _async_prefix_entity_ids(hass, entry)
+    return True
+
+
+def _async_prefix_entity_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """把实体 id 前缀统一成手表的出厂序列号（serial）。
+
+    用 serial 而不是 watchId，是因为 serial 绑的是物理硬件：换绑/重登都不会变。
+    HA 默认用「设备名 + 实体名」生成 entity_id，这里在注册后去掉昵称/旧前缀，
+    只保留 serial 作为前缀。
+    只处理仍是自动生成形态的实体，用户手动改过的不动。
+    """
+    watch_id = entry.data.get(CONF_WATCH_ID, "")
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is None:
+        return
+
+    # 目标前缀：优先 serial（硬件唯一），拿不到才退回 watchId 前 8 位
+    serial = (coordinator.watch_info or {}).get("serial") or ""
+    target = slugify(serial) or slugify((coordinator.device_info or {}).get("serial_number") or "")
+    if not target:
+        target = watch_id[:8]
+    if not target:
+        return
+
+    # 需要认得出的历史前缀：旧 watchId 前 8 位、设备名（含/不含括号后缀）
+    full_name = coordinator.device_info.get("name") or ""
+    old = {watch_id[:8], slugify(full_name), slugify(full_name.split(" (")[0])}
+    old.discard("")
+    old.discard(target)
+    # 必须按长度降序：否则 "wang_xin_chen" 会先于 "wang_xin_chen_1c6bf51d" 命中，
+    # 把 1c6bf51d 当成后缀留下来
+    old = sorted(old, key=len, reverse=True)
+
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    for ent in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
+        obj = ent.entity_id.split(".", 1)[1]
+        if obj == target or obj.startswith(f"{target}_"):
+            continue  # 已经是目标前缀
+        suffix = None
+        for pref in old:
+            if obj == pref:
+                suffix = ""
+                break
+            if obj.startswith(f"{pref}_"):
+                suffix = obj[len(pref) + 1 :]
+                break
+        if suffix is None:
+            continue  # 用户自定义过，不动
+        new_obj = f"{target}_{suffix}" if suffix else target
+        if new_obj == obj:
+            continue
+        try:
+            registry.async_update_entity(ent.entity_id, new_entity_id=f"{ent.domain}.{new_obj}")
+            _LOGGER.info("实体 id 统一前缀: %s -> %s.%s", ent.entity_id, ent.domain, new_obj)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("重命名实体失败 %s: %s", ent.entity_id, exc)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        if not hass.data[DOMAIN]:
+            hass.services.async_remove(DOMAIN, "refresh")
+    return unloaded
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)

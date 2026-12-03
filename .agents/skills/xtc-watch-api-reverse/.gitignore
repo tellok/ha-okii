@@ -1,0 +1,3 @@
+# 别把凭据提交进来
+creds*.json
+*.creds.json

@@ -1,0 +1,5 @@
+refresh:
+  name: 刷新定位
+  description: 立即重新拉取手表位置与状态（不等轮询间隔）。
+  fields:
+    {}

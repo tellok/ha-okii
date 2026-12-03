@@ -1,0 +1,61 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "添加小天才手表",
+        "description": "填入从小天才 App 抓到的账号与设备凭据。每只手表建一个条目，多个账户/多只手表分别添加。",
+        "data": {
+          "watch_id": "手表 ID（watchId）",
+          "account_id": "账户 ID（accountId）",
+          "auth_id": "authId",
+          "device_id": "手机设备 ID（deviceId）",
+          "mac": "MAC",
+          "machine_id": "machineId",
+          "n_device_id": "nDeviceId",
+          "regist_id": "registId",
+          "token": "登录 token（JSON 字符串）",
+          "device_name": "设备显示名（留空则用 App 里的手表昵称）",
+          "scan_interval": "轮询间隔（秒）",
+          "app_device_name": "请求头 Device-Name（手机型号，抓包默认 google-Pixel+4a）"
+        }
+      },
+      "reauth_confirm": {
+        "title": "重新授权小天才手表",
+        "description": "token 或设备凭据失效了，请更新后重新提交。",
+        "data": {
+          "watch_id": "手表 ID（watchId）",
+          "account_id": "账户 ID（accountId）",
+          "auth_id": "authId",
+          "device_id": "手机设备 ID（deviceId）",
+          "mac": "MAC",
+          "machine_id": "machineId",
+          "n_device_id": "nDeviceId",
+          "regist_id": "registId",
+          "token": "登录 token（JSON 字符串）",
+          "device_name": "设备显示名",
+          "scan_interval": "轮询间隔（秒）",
+          "app_device_name": "请求头 Device-Name（手机型号，抓包默认 google-Pixel+4a）"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "连接失败：请检查网络或凭据是否填错",
+      "invalid_auth": "服务端拒绝了这组凭据（token 可能已过期）",
+      "unknown": "未知错误"
+    },
+    "abort": {
+      "already_configured": "这只手表已经添加过了",
+      "reauth_successful": "重新授权成功"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "小天才手表选项",
+        "data": {
+          "scan_interval": "轮询间隔（秒）"
+        }
+      }
+    }
+  }
+}
