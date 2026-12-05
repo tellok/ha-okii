@@ -51,6 +51,8 @@ git clone https://github.com/tellok/ha-okii okii
 
 服务：`okii.refresh` —— 立即重新拉取，不等轮询间隔。
 
+集成还会在每小时的 00、10、20、30、40、50 分钟执行一次同样的刷新。
+
 ## 服务端接口与加密（已完整复刻）
 
 - **nonce**：每请求 8 字节随机 → 16 位 hex 字符串（ASCII），同时用于签名后缀、`Eebbk-Key` 的 RSA 明文、请求/响应 AES 密钥。

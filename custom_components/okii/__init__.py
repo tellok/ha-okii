@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import slugify
 
@@ -411,13 +412,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    async def _refresh(call) -> None:
-        """主动刷新定位（对应 App 定位页的“更新”）。"""
+    async def _refresh(trigger: ServiceCall | datetime) -> None:
+        """通过现有协调器立即刷新定位和状态。"""
+        if isinstance(trigger, datetime):
+            _LOGGER.debug("定时触发定位刷新，配置条目 %s", entry.entry_id)
         await hass.data[DOMAIN][entry.entry_id].async_request_refresh()
 
     hass.services.async_register(DOMAIN, "refresh", _refresh)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     _async_prefix_entity_ids(hass, entry)
+    entry.async_on_unload(
+        async_track_time_change(
+            hass, _refresh, minute=[0, 10, 20, 30, 40, 50], second=0
+        )
+    )
     return True
 
 
