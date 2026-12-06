@@ -28,7 +28,7 @@ git clone https://github.com/tellok/ha-okii okii
 | `regist_id` | registId |
 | `token` | 登录 token（JSON 字符串） |
 | `device_name` | 可选，留空则用 App 里手表昵称 |
-| `scan_interval` | 轮询间隔（默认 60s，可在「配置」里改） |
+| `scan_interval` | 常规读取位置和状态的间隔（默认 60 秒，可在「配置」里改） |
 
 加密/签名密钥为 App 内置固定值，已随代码内置，无需填写。
 
@@ -48,10 +48,11 @@ git clone https://github.com/tellok/ha-okii okii
 | `binary_sensor.<设备名>_zai_xian` | 是否在线 |
 | `binary_sensor.<设备名>_di_dian_liang` | 是否低电量 |
 | `button.<设备名>_shua_xin_ding_wei` | 请求手表采样并上报位置（对应 App 定位页的「更新」） |
+| `number.<设备名>_zhu_dong_ding_wei_jian_ge` | 主动定位间隔，默认 1200 秒 |
 
 调用 `okii.refresh` 会立即重新拉取云端的位置和状态。
 
-集成在每小时的 00、10、20、30、40、50 分钟下发一次定位请求。按钮和定时请求都会跟进查询结果，收到新采样就写入定位实体。手表未及时上报时，实体保留最近一次的位置和 `last_seen`。
+每只手表按自己的「主动定位间隔」定时下发定位请求。修改数值后立即按新间隔重新计时，配置会随设备保存。按钮和定时请求都会跟进查询结果，收到新采样就写入定位实体。手表未及时上报时，实体保留最近一次的位置和 `last_seen`。
 
 ## 服务端接口与加密（已完整复刻）
 

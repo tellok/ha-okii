@@ -23,10 +23,12 @@ CONF_N_DEVICE_ID = "n_device_id"
 CONF_REGIST_ID = "regist_id"
 CONF_TOKEN = "token"
 CONF_SCAN_INTERVAL = "scan_interval"
+CONF_LOCATION_REFRESH_INTERVAL = "location_refresh_interval"
 CONF_DEVICE_NAME = "device_name"
 CONF_APP_DEVICE_NAME = "app_device_name"
 
 DEFAULT_SCAN_INTERVAL = 60
+DEFAULT_LOCATION_REFRESH_INTERVAL = 1200
 
 # OKII 服务端点
 HOST = "https://location.watch.okii.com"

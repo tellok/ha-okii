@@ -128,7 +128,7 @@ class OkiiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return OkiiOptionsFlow(config_entry)
 
 
-class OkiiOptionsFlow(config_entries.OptionsFlow):
+class OkiiOptionsFlow(config_entries.OptionsFlowWithReload):
     """只开放轮询间隔，避免误改凭据。"""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
@@ -136,7 +136,9 @@ class OkiiOptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input=None):
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            return self.async_create_entry(
+                title="", data={**self._entry.options, **user_input}
+            )
         schema = vol.Schema(
             {
                 vol.Optional(
