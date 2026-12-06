@@ -14,9 +14,9 @@ from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import slugify
 
@@ -28,6 +28,7 @@ from .const import (
     CONF_AUTH_ID,
     CONF_DEVICE_ID,
     CONF_DEVICE_NAME,
+    CONF_LOCATION_REFRESH_INTERVAL,
     CONF_MAC,
     CONF_MACHINE_ID,
     CONF_APP_DEVICE_NAME,
@@ -39,6 +40,7 @@ from .const import (
     ACCEPT_LANGUAGE,
     DATA_CENTER_CODE,
     DEFAULT_APP_DEVICE_NAME,
+    DEFAULT_LOCATION_REFRESH_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     GLOBE_ZONE_TIME,
@@ -64,7 +66,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = ["device_tracker", "sensor", "binary_sensor", "button"]
+PLATFORMS = ["device_tracker", "sensor", "binary_sensor", "button", "number"]
 LOCATION_REPORT_TIMEOUT = 120
 LOCATION_REPORT_POLL_DELAYS = (4, 6, 10, 20, 20, 30, 25)
 
@@ -345,6 +347,7 @@ class OkiiCoordinator(DataUpdateCoordinator):
         self.api = OkiiApi(entry.data)
         self.watch_info: dict = {}
         self._location_request: asyncio.Task[bool] | None = None
+        self._cancel_location_timer: CALLBACK_TYPE | None = None
         # 先用 watchId 兜底；拉到手表档案后会被 parse_watch_info 覆盖成 serial
         wid = entry.data.get(CONF_WATCH_ID, entry.entry_id)
         self.device_info: dict = {
@@ -373,6 +376,41 @@ class OkiiCoordinator(DataUpdateCoordinator):
             self.watch_info = extract_watch_fields(payload)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("拉取手表档案失败，退回 watchId 作为设备标识: %s", exc)
+
+    @property
+    def location_refresh_interval(self) -> int:
+        """本设备的主动定位间隔，以秒计。"""
+        return self.entry.options.get(
+            CONF_LOCATION_REFRESH_INTERVAL, DEFAULT_LOCATION_REFRESH_INTERVAL
+        )
+
+    @callback
+    def async_schedule_location_refresh(self) -> None:
+        """从当前时间按配置间隔重新计时。"""
+        self.async_cancel_location_refresh()
+        interval = self.location_refresh_interval
+        self._cancel_location_timer = async_track_time_interval(
+            self.hass, self._async_scheduled_location_refresh, timedelta(seconds=interval)
+        )
+        _LOGGER.debug("主动定位间隔已设为 %s 秒", interval)
+
+    @callback
+    def async_cancel_location_refresh(self) -> None:
+        """取消本设备的定时定位。"""
+        if self._cancel_location_timer is not None:
+            self._cancel_location_timer()
+            self._cancel_location_timer = None
+
+    async def _async_scheduled_location_refresh(self, _now: datetime) -> None:
+        """定时请求手表上报位置。"""
+        if self._location_request is not None and not self._location_request.done():
+            return
+        _LOGGER.debug("定时请求手表定位，间隔 %s 秒", self.location_refresh_interval)
+        try:
+            if not await self.async_request_location_update():
+                _LOGGER.debug("定时定位等待手表上报超时")
+        except HomeAssistantError as exc:
+            _LOGGER.warning("定时定位请求失败: %s", exc)
 
     async def async_request_location_update(self) -> bool:
         """请求手表上报位置，收到新采样就更新实体。"""
@@ -535,23 +573,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """立即重新拉取云端的位置和状态。"""
         await coordinator.async_request_refresh()
 
-    async def _request_location(_now: datetime) -> None:
-        """定时请求手表上报位置。"""
-        _LOGGER.debug("定时请求手表定位")
-        try:
-            if not await coordinator.async_request_location_update():
-                _LOGGER.debug("定时定位等待手表上报超时")
-        except HomeAssistantError as exc:
-            _LOGGER.warning("定时定位请求失败: %s", exc)
-
     hass.services.async_register(DOMAIN, "refresh", _refresh)
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     _async_prefix_entity_ids(hass, entry)
-    entry.async_on_unload(
-        async_track_time_change(
-            hass, _request_location, minute=[0, 10, 20, 30, 40, 50], second=0
-        )
-    )
+    entry.async_on_unload(coordinator.async_cancel_location_refresh)
+    coordinator.async_schedule_location_refresh()
     return True
 
 
@@ -619,7 +644,3 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if not hass.data[DOMAIN]:
             hass.services.async_remove(DOMAIN, "refresh")
     return unloaded
-
-
-async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
