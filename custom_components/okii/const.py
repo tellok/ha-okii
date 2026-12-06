@@ -32,7 +32,7 @@ DEFAULT_SCAN_INTERVAL = 60
 HOST = "https://location.watch.okii.com"
 RSA_PATH = "/rsa"
 LOCATION_PATH = "/location/{watch_id}"
-
+REQUEST_LOCATION_PATH = "/sensor-data-fusion-service/realTimeData/subMultiWatchRealTimeData"
 
 # 手表基础状态（运动/在线）：POST 到 api.watch.okii.com，请求体单独 AES(nonce,gzip({watchId}))
 BASE_STATE_HOST = "https://api.watch.okii.com"

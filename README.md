@@ -47,11 +47,11 @@ git clone https://github.com/tellok/ha-okii okii
 | `binary_sensor.<设备名>_shi_fou_zai_yun_dong` | 是否在运动 |
 | `binary_sensor.<设备名>_zai_xian` | 是否在线 |
 | `binary_sensor.<设备名>_di_dian_liang` | 是否低电量 |
-| `button.<设备名>_shua_xin_ding_wei` | 主动刷新定位（对应 App 定位页的「更新」） |
+| `button.<设备名>_shua_xin_ding_wei` | 请求手表采样并上报位置（对应 App 定位页的「更新」） |
 
-服务：`okii.refresh` —— 立即重新拉取，不等轮询间隔。
+调用 `okii.refresh` 会立即重新拉取云端的位置和状态。
 
-集成还会在每小时的 00、10、20、30、40、50 分钟执行一次同样的刷新。
+集成在每小时的 00、10、20、30、40、50 分钟下发一次定位请求。按钮和定时请求都会跟进查询结果，收到新采样就写入定位实体。手表未及时上报时，实体保留最近一次的位置和 `last_seen`。
 
 ## 服务端接口与加密（已完整复刻）
 
@@ -69,7 +69,8 @@ git clone https://github.com/tellok/ha-okii okii
 
 | 用途 | 方法与路径 |
 |---|---|
-| 定位 | `GET location.watch.okii.com/location/{watchId}` |
+| 读取最近一次定位 | `GET location.watch.okii.com/location/{watchId}` |
+| 请求手表上报定位 | `POST api.watch.okii.com/sensor-data-fusion-service/realTimeData/subMultiWatchRealTimeData`，使用 `location-manual` |
 | 运动/在线 | `POST api.watch.okii.com/watch-base-state-service/baseState/baseStateGet` |
 | 电量百分比 | `POST api.watch.okii.com/watch-base-state-service/baseState/leftState` |
 | 手表档案 | `GET watch.okii.com/watchaccount/id/{watchId}` |
