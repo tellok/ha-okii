@@ -4,6 +4,7 @@ from __future__ import annotations
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -24,7 +25,7 @@ async def async_setup_entry(
 
 
 class OkiiRefreshButton(CoordinatorEntity, ButtonEntity):
-    """主动请求刷新定位（立即重新拉取，不等待轮询间隔）。"""
+    """立即请求手表采样并上报位置。"""
 
     _attr_has_entity_name = True
     _attr_name = "刷新定位"
@@ -43,7 +44,8 @@ class OkiiRefreshButton(CoordinatorEntity, ButtonEntity):
         return DeviceInfo(**self.coordinator.device_info)
 
     async def async_press(self) -> None:
-        await self.coordinator.async_request_refresh()
+        if not await self.coordinator.async_request_location_update():
+            raise HomeAssistantError("定位请求已提交，等待手表上报超时")
 
 
 class OkiiRingButton(CoordinatorEntity, ButtonEntity):

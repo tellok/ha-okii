@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import slugify
@@ -45,6 +47,7 @@ from .const import (
     LOCATION_PATH,
     FIND_WATCH_HOST,
     FINDWATCHES_PATH,
+    REQUEST_LOCATION_PATH,
     RSA_PATH,
     VERSION,
     WATCH_INFO_HOST,
@@ -62,6 +65,8 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = ["device_tracker", "sensor", "binary_sensor", "button"]
+LOCATION_REPORT_TIMEOUT = 120
+LOCATION_REPORT_POLL_DELAYS = (4, 6, 10, 20, 20, 30, 25)
 
 
 class OkiiApiError(Exception):
@@ -159,6 +164,48 @@ class OkiiApi:
         watch_id = self.data[CONF_WATCH_ID]
         return await self._get(HOST + LOCATION_PATH.format(watch_id=watch_id))
 
+    async def async_send_location_request(
+        self, bind_number: str, inner_model: str
+    ) -> datetime:
+        """下发 App「更新」使用的单次定位指令，返回指令时间。"""
+        watch_id = self.data[CONF_WATCH_ID]
+        requested_at = datetime.now(timezone.utc)
+        request_time = int(requested_at.timestamp() * 1000)
+        scene = "A_clickUpdate"
+        extra = {
+            "watchId": watch_id,
+            "frequency": -1,
+            "fixedPositionScene": 0,
+            "uid": f"{scene}_{request_time}_{bind_number}",
+            "requestScene": scene,
+            "requestTime": request_time,
+            "requestInnerModel": inner_model,
+        }
+        body = {
+            "watchId": watch_id,
+            "subscriberId": self.data[CONF_ACCOUNT_ID],
+            "version": VERSION.removeprefix("A_"),
+            "type": 1,
+            "subWatchInfos": [
+                {
+                    "watchId": watch_id,
+                    "subAppInfos": [
+                        {
+                            "subAppName": "location-manual",
+                            "extra": json.dumps(extra, separators=(",", ":")),
+                        }
+                    ],
+                }
+            ],
+        }
+        payload = await self._post(
+            BASE_STATE_HOST + REQUEST_LOCATION_PATH,
+            json.dumps(body, separators=(",", ":")),
+        )
+        if payload.get("code") != "000001" or payload.get("pushError"):
+            raise OkiiApiError(f"云端未接受手表定位请求（code={payload.get('code')}）")
+        return requested_at
+
     async def async_play_sound(self) -> dict:
         """让手表响铃 60 秒（App「找手表」页的播放声音）。
 
@@ -207,7 +254,7 @@ class OkiiApi:
 
 
 def extract_watch_fields(payload: dict) -> dict:
-    """从 /watchaccount/id/{id} 响应里提取展示用字段（放到实体属性）。"""
+    """从 /watchaccount/id/{id} 响应里提取设备资料。"""
     data = payload.get("data") if isinstance(payload, dict) else None
     item = None
     if isinstance(data, list) and data:
@@ -223,6 +270,8 @@ def extract_watch_fields(payload: dict) -> dict:
     return {
         "watch_name": g("name"),
         "model": g("model"),
+        "inner_model": g("innerModel"),
+        "bind_number": g("bindNumber"),
         "firmware": g("firmware"),
         "serial": g("serial"),
         "imei": g("imei"),
@@ -284,6 +333,7 @@ class OkiiCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=timedelta(
                 seconds=entry.options.get(
@@ -294,6 +344,7 @@ class OkiiCoordinator(DataUpdateCoordinator):
         self.entry = entry
         self.api = OkiiApi(entry.data)
         self.watch_info: dict = {}
+        self._location_request: asyncio.Task[bool] | None = None
         # 先用 watchId 兜底；拉到手表档案后会被 parse_watch_info 覆盖成 serial
         wid = entry.data.get(CONF_WATCH_ID, entry.entry_id)
         self.device_info: dict = {
@@ -323,16 +374,80 @@ class OkiiCoordinator(DataUpdateCoordinator):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("拉取手表档案失败，退回 watchId 作为设备标识: %s", exc)
 
+    async def async_request_location_update(self) -> bool:
+        """请求手表上报位置，收到新采样就更新实体。"""
+        if self._location_request is None or self._location_request.done():
+            self._location_request = self.entry.async_create_background_task(
+                self.hass, self._async_request_location_update(), f"{DOMAIN} 定位请求"
+            )
+        return await asyncio.shield(self._location_request)
+
+    async def _async_request_location_update(self) -> bool:
+        if not self.watch_info.get("bind_number") or not self.watch_info.get("inner_model"):
+            await self.async_load_device_info()
+        bind_number = self.watch_info.get("bind_number")
+        inner_model = self.watch_info.get("inner_model")
+        if not bind_number or not inner_model:
+            raise HomeAssistantError("手表档案缺少主动定位所需的绑定信息")
+
+        previous_time = (self.data or {}).get("position_time")
+        try:
+            requested_at = await self.api.async_send_location_request(bind_number, inner_model)
+        except OkiiApiError as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        except (aiohttp.ClientError, TimeoutError, UpdateFailed) as exc:
+            raise HomeAssistantError("向小天才云端提交定位请求失败") from exc
+        _LOGGER.debug("已向小天才云端提交单次定位请求")
+
+        # 手表的 createTime 可能只有秒级精度。
+        earliest_time = requested_at.replace(microsecond=0)
+        try:
+            async with asyncio.timeout(LOCATION_REPORT_TIMEOUT):
+                for delay in LOCATION_REPORT_POLL_DELAYS:
+                    await asyncio.sleep(delay)
+                    if self._has_new_location(self.data or {}, previous_time, earliest_time):
+                        return True
+                    try:
+                        location = await self._fetch_location()
+                    except (aiohttp.ClientError, TimeoutError, UpdateFailed) as exc:
+                        _LOGGER.debug("读取手表定位回报失败: %s", type(exc).__name__)
+                        continue
+
+                    current = self.data or {}
+                    if self._has_new_location(current, previous_time, earliest_time):
+                        return True
+                    if self._has_new_location(location, previous_time, earliest_time):
+                        self.async_set_updated_data({**current, **location})
+                        return True
+        except TimeoutError:
+            pass
+        return False
+
+    @staticmethod
+    def _has_new_location(
+        location: dict, previous_time: datetime | None, earliest_time: datetime
+    ) -> bool:
+        position_time = location.get("position_time")
+        return (
+            position_time is not None
+            and position_time >= earliest_time
+            and (previous_time is None or position_time > previous_time)
+            and location.get("latitude") is not None
+            and location.get("longitude") is not None
+        )
+
     async def _async_update_data(self) -> dict:
         try:
             location = await self._fetch_location()
             state = await self._fetch_base_state()
-            if state:
-                location.update(state)
             left = await self._fetch_left_state()
-            if left:
-                location.update(left)
-            return location
+            # 定位回报可能先于这次轮询写入，保留已经收到的较新位置。
+            current = self.data or {}
+            current_time = current.get("position_time")
+            position_time = location["position_time"]
+            if current_time and position_time and current_time > position_time:
+                location = {key: current[key] for key in location if key in current}
+            return {**location, **state, **left}
         except UpdateFailed:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -340,7 +455,11 @@ class OkiiCoordinator(DataUpdateCoordinator):
 
     async def _fetch_location(self) -> dict:
         payload = await self.api.async_get_location()
-        data = payload.get("data", {}) if isinstance(payload, dict) else {}
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not isinstance(data, dict):
+            data = {}
         lon = data.get("longitude") or data.get("lng")
         lat = data.get("latitude") or data.get("lat")
         w_lon, w_lat = (
@@ -412,18 +531,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    async def _refresh(trigger: ServiceCall | datetime) -> None:
-        """通过现有协调器立即刷新定位和状态。"""
-        if isinstance(trigger, datetime):
-            _LOGGER.debug("定时触发定位刷新，配置条目 %s", entry.entry_id)
-        await hass.data[DOMAIN][entry.entry_id].async_request_refresh()
+    async def _refresh(_call: ServiceCall) -> None:
+        """立即重新拉取云端的位置和状态。"""
+        await coordinator.async_request_refresh()
+
+    async def _request_location(_now: datetime) -> None:
+        """定时请求手表上报位置。"""
+        _LOGGER.debug("定时请求手表定位")
+        try:
+            if not await coordinator.async_request_location_update():
+                _LOGGER.debug("定时定位等待手表上报超时")
+        except HomeAssistantError as exc:
+            _LOGGER.warning("定时定位请求失败: %s", exc)
 
     hass.services.async_register(DOMAIN, "refresh", _refresh)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     _async_prefix_entity_ids(hass, entry)
     entry.async_on_unload(
         async_track_time_change(
-            hass, _refresh, minute=[0, 10, 20, 30, 40, 50], second=0
+            hass, _request_location, minute=[0, 10, 20, 30, 40, 50], second=0
         )
     )
     return True
